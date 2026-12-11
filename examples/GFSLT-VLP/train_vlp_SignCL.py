@@ -142,7 +142,7 @@ def get_args_parser():
 
     # * wandb params
     parser.add_argument("--log_all", action="store_true",
-                        help="flag to log in all processes, otherwise only in rank0",
+                        help="kept for old commands; every rank already logs into one wandb group",
                         )
     parser.add_argument("--entity", type=str,
                         help="wandb entity",
@@ -526,33 +526,21 @@ def main_extract_features(args, config):
 
 
 def setup_run(args, config):
-    if args.log_all:
-        os.environ["WANDB_MODE"] = config['training']['wandb'] if not args.eval else 'disabled'
-        run = wandb.init(
-            entity=args.entity,
-            project=args.project,
-            group=args.output_dir.split('/')[-1],
-            config=config,
-        )
-        run.define_metric("epoch")
-        run.define_metric("training/*", step_metric="epoch")
-        run.define_metric("dev/*", step_metric="epoch")
-    else:
-        if utils.is_main_process():
-            os.environ["WANDB_MODE"] = config['training']['wandb'] if not args.eval else 'disabled'
-            run = wandb.init(
-                entity=args.entity,
-                project=args.project,
-                config=config,
-            )
-            run.define_metric("epoch")
-            run.define_metric("training/*", step_metric="epoch")
-            run.define_metric("dev/*", step_metric="epoch")
-            run.name = args.output_dir.split('/')[-1]
-        else:
-            os.environ["WANDB_MODE"] = 'disabled'
-            run = False
-
+    # 每张卡各建一条 wandb。group 相同，界面上可以折叠成一组，不会散成一堆。
+    # 这里还没做分布式初始化，不能用 get_rank()，否则每张卡都会叫 rank0。
+    rank = utils.launch_rank()
+    exp_name = args.output_dir.split('/')[-1]
+    os.environ["WANDB_MODE"] = config['training']['wandb'] if not args.eval else 'disabled'
+    run = wandb.init(
+        entity=args.entity,
+        project=args.project,
+        group=exp_name,
+        name=f"rank{rank}",
+        config=config,
+    )
+    run.define_metric("epoch")
+    run.define_metric("training/*", step_metric="epoch")
+    run.define_metric("dev/*", step_metric="epoch")
     return run
 
 

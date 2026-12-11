@@ -381,14 +381,9 @@ def main(args, config):
 
         print(f'Max BELU-4: {max_accuracy:.2f}%')
 
-        if epoch - last_acc_epoch > 10:
-            cl_decay = cl_decay * args.decay_rate
-            last_acc_epoch = epoch
-
-        if utils.is_main_process():
-            wandb.log(
-                {'epoch': epoch + 1, 'training/train_loss': train_stats['loss'], 'dev/dev_loss': test_stats['loss'],
-                 'dev/Bleu_4': test_stats['belu4'], 'dev/Best_Bleu_4': max_accuracy})
+        wandb.log(
+            {'epoch': epoch + 1, 'training/train_loss': train_stats['loss'], 'dev/dev_loss': test_stats['loss'],
+             'dev/Bleu_4': test_stats['belu4'], 'dev/Best_Bleu_4': max_accuracy})
 
         log_stats = {**{f'train_{k}': v for k, v in train_stats.items()},
                      **{f'test_{k}': v for k, v in test_stats.items()},
@@ -575,16 +570,21 @@ if __name__ == '__main__':
     with open(args.config, 'r+', encoding='utf-8') as f:
         config = yaml.load(f, Loader=yaml.FullLoader)
 
-    os.environ["WANDB_MODE"] = config['training']['wandb'] if not args.eval else 'disabled'
-    # 分布式还没初始化时，每张卡都会被当成主进程。用启动时的 RANK，只让第 0 张卡记录。
+    # 每张卡各建一条 wandb，group 用本次实验名，界面上可以折叠成一组。
     # entity 必须写 swr0311，否则 wandb 会记到账号的默认团队 vera-team。
-    rank = int(os.environ.get("RANK", "0"))
-    if rank == 0:
-        wandb.init(entity='swr0311', project='SignCL-opt-dsl-SLT', config=config)
-        wandb.run.name = args.output_dir.split('/')[-1]
-        wandb.define_metric("epoch")
-        wandb.define_metric("training/*", step_metric="epoch")
-        wandb.define_metric("dev/*", step_metric="epoch")
+    rank = utils.launch_rank()
+    exp_name = args.output_dir.split('/')[-1]
+    os.environ["WANDB_MODE"] = config['training']['wandb'] if not args.eval else 'disabled'
+    wandb.init(
+        entity='swr0311',
+        project='SignCL-opt-dsl-SLT',
+        group=exp_name,
+        name=f"rank{rank}",
+        config=config,
+    )
+    wandb.define_metric("epoch")
+    wandb.define_metric("training/*", step_metric="epoch")
+    wandb.define_metric("dev/*", step_metric="epoch")
 
     if args.output_dir:
         Path(args.output_dir).mkdir(parents=True, exist_ok=True)

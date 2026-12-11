@@ -239,6 +239,37 @@ def is_main_process():
     return get_rank() == 0
 
 
+def launch_rank():
+    """本次启动分配的进程号。
+
+    wandb 在分布式初始化之前就创建。那时 get_rank() 在每张卡上都是 0。
+    torch.distributed.launch 会事先写入 RANK，第一张卡是 0，后面依次是 1、2、3。
+    CUDA_VISIBLE_DEVICES=4,5,6,7 时，这四个进程的名字仍是 rank0 到 rank3。
+    """
+    for key in ("RANK", "LOCAL_RANK"):
+        value = os.environ.get(key, "").strip()
+        if value != "":
+            return int(value)
+    return 0
+
+
+def is_first_process():
+    """本次启动里排在最前面的那张卡。
+
+    torch.distributed.launch 给每张卡设置 LOCAL_RANK，第一张是 0。
+    它对应 CUDA_VISIBLE_DEVICES 里写在最前面的卡，不一定是物理 0 号卡。
+    例如 CUDA_VISIBLE_DEVICES=4,5,6,7 时，记录的是物理 4 号卡。
+    分布式还没初始化时，is_main_process() 在每张卡上都是 True，不能用来判断 wandb。
+    """
+    local_rank = os.environ.get("LOCAL_RANK", "").strip()
+    if local_rank != "":
+        return int(local_rank) == 0
+    rank = os.environ.get("RANK", "").strip()
+    if rank != "":
+        return int(rank) == 0
+    return True
+
+
 def save_on_master(*args, **kwargs):
     if is_main_process():
         torch.save(*args, **kwargs)
