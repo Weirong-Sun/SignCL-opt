@@ -451,6 +451,10 @@ def config_decoder(config):
         # 编码器要和预训练出来的 3 层视觉编码器一致，用 12 层 config.json 会把 9 层没见过手语的文本层叠在视觉特征上。
 
 
+# 每条训练视频对应一个 128 维流向量，按 gfslt_name 查找。验证集和测试集没有对应条目。
+STREAM_VECTOR_NPZ = "/data2/wsun/slot5_stream_20261126/out/gfslt_stream_vectors.npz"
+
+
 class gloss_free_model(nn.Module):
     def __init__(self, config, args, embed_dim=1024, pretrain=None):
         super(gloss_free_model, self).__init__()
@@ -468,6 +472,50 @@ class gloss_free_model(nn.Module):
             self.sign_emb = nn.Identity()
             self.embed_scale = 1.0
 
+        stream_vectors, stream_index = self._load_stream_vectors(STREAM_VECTOR_NPZ)
+        # 向量表不写入 checkpoint，下次启动仍从 npz 读取。线性层会随模型保存。
+        self.register_buffer("stream_vectors", stream_vectors, persistent=False)
+        self.stream_name_to_idx = stream_index
+        self.stream_proj = nn.Linear(stream_vectors.size(1), embed_dim)
+        self._warned_missing_stream = False
+
+    @staticmethod
+    def _load_stream_vectors(path):
+        if not Path(path).is_file():
+            raise FileNotFoundError(f"找不到流向量文件: {path}")
+        data = np.load(path, allow_pickle=True)
+        names = [str(name) for name in data["gfslt_name"].tolist()]
+        vectors = torch.from_numpy(np.asarray(data["z_stream"], dtype=np.float32))
+        if vectors.ndim != 2 or vectors.size(1) != 128:
+            raise ValueError(f"{path} 里的 z_stream 应为 [N, 128]，实际是 {tuple(vectors.shape)}")
+        if len(names) != vectors.size(0):
+            raise ValueError(f"gfslt_name 有 {len(names)} 条，z_stream 有 {vectors.size(0)} 行")
+        return vectors, {name: i for i, name in enumerate(names)}
+
+    def _append_stream_token(self, inputs_embeds, attention_mask, names):
+        """把该样本的 128 维流向量投到 1024 维，接在时间维最后，mask 加长 1。"""
+        if names is None:
+            raise KeyError("src_input 里没有 name_batch，无法按样本名查找流向量")
+        rows = []
+        for name in names:
+            name = str(name)
+            index = self.stream_name_to_idx.get(name)
+            if index is None:
+                if name.startswith("train/"):
+                    raise KeyError(f"训练集样本 {name} 在流向量 npz 里没有 gfslt_name")
+                if not self._warned_missing_stream:
+                    print(f"流向量 npz 只有训练集。{name} 使用 128 维 0 向量。")
+                    self._warned_missing_stream = True
+                rows.append(inputs_embeds.new_zeros(self.stream_vectors.size(1)))
+            else:
+                rows.append(self.stream_vectors[index].to(dtype=inputs_embeds.dtype))
+        stream = torch.stack(rows, dim=0).to(inputs_embeds.device)
+        token = self.stream_proj(stream).unsqueeze(1)
+        inputs_embeds = torch.cat([inputs_embeds, token], dim=1)
+        extra_mask = attention_mask.new_ones(attention_mask.size(0), 1)
+        attention_mask = torch.cat([attention_mask, extra_mask], dim=1)
+        return inputs_embeds, attention_mask
+
     def share_forward(self, src_input):
 
         frames_feature, image_feats = self.backbone(src_input['input_ids'].cuda(), src_input['src_length_batch'])
@@ -475,6 +523,8 @@ class gloss_free_model(nn.Module):
 
         inputs_embeds = self.sign_emb(frames_feature)
         inputs_embeds = self.embed_scale * inputs_embeds
+        inputs_embeds, attention_mask = self._append_stream_token(
+            inputs_embeds, attention_mask, src_input.get('name_batch'))
 
         return inputs_embeds, attention_mask, image_feats
 
