@@ -134,6 +134,20 @@ def get_args_parser():
     parser.add_argument('--start_epoch', default=0, type=int, metavar='N',
                         help='start epoch')
     parser.add_argument('--eval', action='store_true', help='Perform evaluation only')
+    parser.add_argument('--stream-bias-dir', default='',
+                        help='Optional precomputed dev.json/test.json. Training loss is unchanged.')
+    parser.add_argument('--stream-bias', action='store_true',
+                        help='At beam search, compute keypoints and neighbor words for the current batch only.')
+    parser.add_argument('--stream-bias-bonus', default=1.0, type=float,
+                        help='Score added to a neighbor word during beam search.')
+    parser.add_argument('--stream-bias-oracle', action='store_true',
+                        help='Diagnostic only: boost a neighbor word only if the reference contains it.')
+    parser.add_argument('--stream-bias-class', action='store_true',
+                        help='Confirm only a weather or direction class that wins at least 5 of 8 neighbors, and only if that token is already in the top 5.')
+    parser.add_argument('--stream-bias-class-extra', action='store_true',
+                        help='Also confirm time and degree glosses under the same 5-of-8 rule. Place and number stay out.')
+    parser.add_argument('--eval-split', default='both', choices=['dev', 'test', 'both'],
+                        help='Which split to score when --eval is set.')
     parser.add_argument('--dist-eval', action='store_true', default=False, help='Enabling distributed evaluation')
     parser.add_argument('--num_workers', default=8, type=int)
     parser.add_argument('--pin-mem', action='store_true',
@@ -225,6 +239,11 @@ def main(args, config):
 
     print(f"Creating model:")
     tokenizer = MBartTokenizer.from_pretrained(config['model']['transformer'], src_lang='de_DE', tgt_lang='de_DE')
+    neighbor_bias = None
+    if args.stream_bias_dir:
+        from stream_neighbor_bias import load_bias_table
+        neighbor_bias = load_bias_table(args.stream_bias_dir)
+        print(f"束搜索近邻词加分: {len(neighbor_bias)} 句，目录 {args.stream_bias_dir}")
     model = gloss_free_model(config, args)
     model.to(device)
     print(model)
@@ -324,12 +343,14 @@ def main(args, config):
     if args.eval:
         if not args.resume:
             logger.warning('Please specify the trained model: --resume /path/to/best_checkpoint.pth')
-        test_stats = evaluate(args, dev_dataloader, model, model_without_ddp, tokenizer, criterion, config, UNK_IDX,
-                              SPECIAL_SYMBOLS, PAD_IDX, device)
-        print(f"BELU-4 of the network on the {len(dev_dataloader)} dev videos: {test_stats['belu4']:.2f} ")
-        test_stats = evaluate(args, test_dataloader, model, model_without_ddp, tokenizer, criterion, config, UNK_IDX,
-                              SPECIAL_SYMBOLS, PAD_IDX, device)
-        print(f"BELU-4 of the network on the {len(test_dataloader)} test videos: {test_stats['belu4']:.2f}")
+        if args.eval_split in ('dev', 'both'):
+            test_stats = evaluate(args, dev_dataloader, model, model_without_ddp, tokenizer, criterion, config, UNK_IDX,
+                                  SPECIAL_SYMBOLS, PAD_IDX, device, neighbor_bias=neighbor_bias)
+            print(f"BELU-4 of the network on the {len(dev_dataloader)} dev videos: {test_stats['belu4']:.2f} ")
+        if args.eval_split in ('test', 'both'):
+            test_stats = evaluate(args, test_dataloader, model, model_without_ddp, tokenizer, criterion, config, UNK_IDX,
+                                  SPECIAL_SYMBOLS, PAD_IDX, device, neighbor_bias=neighbor_bias)
+            print(f"BELU-4 of the network on the {len(test_dataloader)} test videos: {test_stats['belu4']:.2f}")
         return
 
     print(f"Start training for {args.epochs} epochs")
@@ -358,7 +379,8 @@ def main(args, config):
                 }, checkpoint_path)
 
         test_stats = evaluate(args, dev_dataloader, model, model_without_ddp, tokenizer, criterion, config, UNK_IDX,
-                              SPECIAL_SYMBOLS, PAD_IDX, device, epoch=epoch, cl_decay=cl_decay)
+                              SPECIAL_SYMBOLS, PAD_IDX, device, epoch=epoch, cl_decay=cl_decay,
+                              neighbor_bias=neighbor_bias)
         print(f"BELU-4 of the network on the {len(dev_dataloader)} dev videos: {test_stats['belu4']:.2f}")
 
         if max_accuracy < test_stats["belu4"]:
@@ -401,11 +423,11 @@ def main(args, config):
         model_without_ddp.load_state_dict(checkpoint['model'], strict=True)
 
         test_stats = evaluate(args, dev_dataloader, model, model_without_ddp, tokenizer, criterion, config, UNK_IDX,
-                              SPECIAL_SYMBOLS, PAD_IDX, device)
+                              SPECIAL_SYMBOLS, PAD_IDX, device, neighbor_bias=neighbor_bias)
         print(f"BELU-4 of the network on the {len(dev_dataloader)} dev videos: {test_stats['belu4']:.2f}")
 
         test_stats = evaluate(args, test_dataloader, model, model_without_ddp, tokenizer, criterion, config, UNK_IDX,
-                              SPECIAL_SYMBOLS, PAD_IDX, device)
+                              SPECIAL_SYMBOLS, PAD_IDX, device, neighbor_bias=neighbor_bias)
         print(f"BELU-4 of the network on the {len(test_dataloader)} test videos: {test_stats['belu4']:.2f}")
 
     total_time = time.time() - start_time
@@ -471,8 +493,13 @@ def train_one_epoch(args, model: torch.nn.Module, criterion: nn.CrossEntropyLoss
 
 
 def evaluate(args, dev_dataloader, model, model_without_ddp, tokenizer, criterion, config, UNK_IDX, SPECIAL_SYMBOLS,
-             PAD_IDX, device, epoch=999, cl_decay=1.0):
+             PAD_IDX, device, epoch=999, cl_decay=1.0, neighbor_bias=None):
     model.eval()
+    # 和原来的验证一样：走到这一批 RGB，才算这一批。流向量不提前为整个验证集生成。
+    online_bias = None
+    if getattr(args, "stream_bias", False):
+        from stream_neighbor_bias import OnlineNeighborBias
+        online_bias = OnlineNeighborBias()
 
     metric_logger = utils.MetricLogger(delimiter="  ")
     header = 'Test:'
@@ -481,7 +508,7 @@ def evaluate(args, dev_dataloader, model, model_without_ddp, tokenizer, criterio
         tgt_pres = []
         tgt_refs = []
 
-        for step, (src_input, tgt_input,_) in enumerate(metric_logger.log_every(dev_dataloader, 10, header)):
+        for step, (src_input, tgt_input, name_batch) in enumerate(metric_logger.log_every(dev_dataloader, 10, header)):
 
             out_logits, output, frames_feature = model(src_input, tgt_input)
             total_loss = 0.0
@@ -503,8 +530,27 @@ def evaluate(args, dev_dataloader, model, model_without_ddp, tokenizer, criterio
             metric_logger.update(loss=total_loss.item())
             metric_logger.update(cl_loss=total_cl_loss.item())
             metric_logger.update(cl_decay=cl_decay)
+            logits_processor = None
+            bias_table = neighbor_bias
+            if online_bias is not None and isinstance(name_batch, (list, tuple)):
+                bias_table = online_bias.ensure(name_batch)
+            if bias_table is not None and isinstance(name_batch, (list, tuple)):
+                from stream_neighbor_bias import build_class_processor, build_processor, filter_words_in_text
+                if getattr(args, "stream_bias_class", False):
+                    logits_processor = build_class_processor(
+                        name_batch, bias_table, tokenizer, num_beams=4,
+                        bonus=getattr(args, "stream_bias_bonus", 0.2), topk=5,
+                        extra=getattr(args, "stream_bias_class_extra", False))
+                else:
+                    if getattr(args, "stream_bias_oracle", False):
+                        refs = tokenizer.batch_decode(tgt_input['input_ids'], skip_special_tokens=True)
+                        bias_table = filter_words_in_text(name_batch, bias_table, refs)
+                    logits_processor = build_processor(
+                        name_batch, bias_table, tokenizer, num_beams=4,
+                        bonus=getattr(args, "stream_bias_bonus", 1.0))
             output = model_without_ddp.generate(src_input, max_new_tokens=150, num_beams=4,
-                                                decoder_start_token_id=tokenizer.lang_code_to_id['de_DE']
+                                                decoder_start_token_id=tokenizer.lang_code_to_id['de_DE'],
+                                                logits_processor=logits_processor,
                                                 )
 
             tgt_input['input_ids'] = tgt_input['input_ids'].to(device)

@@ -492,12 +492,14 @@ class gloss_free_model(nn.Module):
         output = out['encoder_last_hidden_state'][:, 0, :]
         return out['logits'], output, frames_feature
 
-    def generate(self, src_input, max_new_tokens, num_beams, decoder_start_token_id):
+    def generate(self, src_input, max_new_tokens, num_beams, decoder_start_token_id, logits_processor=None):
         inputs_embeds, attention_mask, frames_feature = self.share_forward(src_input)
 
+        # logits_processor 只在推理的束搜索里给近邻词加分，不改变画面特征。
         out = self.mbart.generate(inputs_embeds=inputs_embeds,
                                   attention_mask=attention_mask.cuda(), max_new_tokens=max_new_tokens,
                                   num_beams=num_beams,
-                                  decoder_start_token_id=decoder_start_token_id
+                                  decoder_start_token_id=decoder_start_token_id,
+                                  logits_processor=logits_processor,
                                   )
         return out
