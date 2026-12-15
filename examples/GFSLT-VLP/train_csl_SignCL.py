@@ -433,7 +433,7 @@ def train_one_epoch(args, model: torch.nn.Module, criterion: nn.CrossEntropyLoss
 
         total_loss = 0.0
 
-        out_logits, output, frames_feature, stream_loss = model(src_input, tgt_input)
+        out_logits, output, frames_feature = model(src_input, tgt_input)
         label = tgt_input['input_ids'].reshape(-1)
         logits = out_logits.reshape(-1, out_logits.shape[-1])
         tgt_loss = criterion(logits, label.to(device, non_blocking=True))
@@ -449,8 +449,6 @@ def train_one_epoch(args, model: torch.nn.Module, criterion: nn.CrossEntropyLoss
             total_loss += tgt_loss
         else:
             total_loss += tgt_loss + 0.001 * cl_loss
-        # CSL 不用流向量。乘 0 只是让预测头留在计算图里，损失数值不变。
-        total_loss = total_loss + stream_loss * 0
         optimizer.zero_grad()
         total_loss.backward()
         optimizer.step()
@@ -490,7 +488,7 @@ def evaluate(args, dev_dataloader, model, model_without_ddp, tokenizer, criterio
         total_cl_loss = 0.0
         for step, (src_input, tgt_input, _) in enumerate(metric_logger.log_every(dev_dataloader, 10, header)):
 
-            out_logits, output, frames_feature, _ = model(src_input, tgt_input)
+            out_logits, output, frames_feature = model(src_input, tgt_input)
             label = tgt_input['input_ids'].reshape(-1)
 
             logits = out_logits.reshape(-1, out_logits.shape[-1])

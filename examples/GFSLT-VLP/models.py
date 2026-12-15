@@ -451,11 +451,6 @@ def config_decoder(config):
         # 编码器要和预训练出来的 3 层视觉编码器一致，用 12 层 config.json 会把 9 层没见过手语的文本层叠在视觉特征上。
 
 
-# 每条训练视频对应一个 128 维流向量，按 gfslt_name 查找。
-# 只在训练时当作预测目标，不拼进 mBART 的输入。验证集和测试集没有对应条目。
-STREAM_VECTOR_NPZ = "/data2/wsun/slot5_stream_20261126/out/gfslt_stream_vectors.npz"
-
-
 class gloss_free_model(nn.Module):
     def __init__(self, config, args, embed_dim=1024, pretrain=None):
         super(gloss_free_model, self).__init__()
@@ -473,66 +468,6 @@ class gloss_free_model(nn.Module):
             self.sign_emb = nn.Identity()
             self.embed_scale = 1.0
 
-        stream_vectors, stream_index = self._load_stream_vectors(STREAM_VECTOR_NPZ)
-        # 向量表不写入 checkpoint，下次启动仍从 npz 读取。预测头会随模型保存并参与训练。
-        self.register_buffer("stream_vectors", stream_vectors, persistent=False)
-        self.stream_name_to_idx = stream_index
-        self.stream_head = nn.Linear(embed_dim, stream_vectors.size(1))
-        print(f"流向量预测目标已载入: {len(stream_index)} 条，维度 {stream_vectors.size(1)}")
-
-    @staticmethod
-    def _load_stream_vectors(path):
-        if not Path(path).is_file():
-            raise FileNotFoundError(f"找不到流向量文件: {path}")
-        data = np.load(path, allow_pickle=True)
-        names = [str(name) for name in data["gfslt_name"].tolist()]
-        vectors = torch.from_numpy(np.asarray(data["z_stream"], dtype=np.float32))
-        if vectors.ndim != 2 or vectors.size(1) != 128:
-            raise ValueError(f"{path} 里的 z_stream 应为 [N, 128]，实际是 {tuple(vectors.shape)}")
-        if len(names) != vectors.size(0):
-            raise ValueError(f"gfslt_name 有 {len(names)} 条，z_stream 有 {vectors.size(0)} 行")
-        return vectors, {name: i for i, name in enumerate(names) if name}
-
-    def stream_aux_loss(self, frame_feats, attention_mask, names):
-        """用整句画面特征预测流向量。查不到或向量为 0 的句子不计入。
-
-        frame_feats 是送进 mBART 的画面特征，形状 [句子数, 时间, 1024]。
-        先按有效帧做平均，再投到 128 维。目标和预测都做成单位长度，损失是 1 减余弦相似度。
-        """
-        if not self.training:
-            return frame_feats.new_zeros(())
-        if attention_mask.size(1) != frame_feats.size(1):
-            raise RuntimeError(
-                f"画面特征和 mask 长度不一致: {tuple(frame_feats.shape)} vs {tuple(attention_mask.shape)}"
-            )
-
-        keep = []
-        targets = []
-        if names is not None:
-            for position, name in enumerate(names):
-                index = self.stream_name_to_idx.get(str(name))
-                if index is None:
-                    continue
-                vector = self.stream_vectors[index]
-                if float(vector.norm()) < 1e-6:
-                    continue
-                keep.append(position)
-                targets.append(vector)
-
-        if not keep:
-            # 这一批没有可学的句子。预测头仍走一次，分布式训练才不会把它当成没用到的参数。
-            return self.stream_head(frame_feats[:, :1, :]).sum() * 0.0
-
-        index = torch.tensor(keep, device=frame_feats.device, dtype=torch.long)
-        feats = frame_feats.index_select(0, index)
-        mask = attention_mask.to(device=frame_feats.device, dtype=frame_feats.dtype).index_select(0, index)
-        denom = mask.sum(dim=1, keepdim=True).clamp(min=1.0)
-        pooled = (feats * mask.unsqueeze(-1)).sum(dim=1) / denom
-        predicted = F.normalize(self.stream_head(pooled), dim=-1)
-        target = torch.stack(targets, dim=0).to(device=frame_feats.device, dtype=frame_feats.dtype)
-        target = F.normalize(target, dim=-1)
-        return (1.0 - (predicted * target).sum(dim=-1)).mean()
-
     def share_forward(self, src_input):
 
         frames_feature, image_feats = self.backbone(src_input['input_ids'].cuda(), src_input['src_length_batch'])
@@ -546,8 +481,6 @@ class gloss_free_model(nn.Module):
     def forward(self, src_input, tgt_input):
 
         inputs_embeds, attention_mask, frames_feature = self.share_forward(src_input)  # inputs_embeds : B, L, C
-        stream_loss = self.stream_aux_loss(
-            inputs_embeds, attention_mask, src_input.get('name_batch'))
 
         out = self.mbart(inputs_embeds=inputs_embeds,
                          attention_mask=attention_mask.cuda(),
@@ -557,7 +490,7 @@ class gloss_free_model(nn.Module):
                          return_dict=True,
                          )
         output = out['encoder_last_hidden_state'][:, 0, :]
-        return out['logits'], output, frames_feature, stream_loss
+        return out['logits'], output, frames_feature
 
     def generate(self, src_input, max_new_tokens, num_beams, decoder_start_token_id):
         inputs_embeds, attention_mask, frames_feature = self.share_forward(src_input)

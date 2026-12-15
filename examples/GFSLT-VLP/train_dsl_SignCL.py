@@ -382,9 +382,7 @@ def main(args, config):
         print(f'Max BELU-4: {max_accuracy:.2f}%')
 
         wandb.log(
-            {'epoch': epoch + 1, 'training/train_loss': train_stats['loss'],
-             'training/stream_loss': train_stats.get('stream_loss', 0.0),
-             'dev/dev_loss': test_stats['loss'],
+            {'epoch': epoch + 1, 'training/train_loss': train_stats['loss'], 'dev/dev_loss': test_stats['loss'],
              'dev/Bleu_4': test_stats['belu4'], 'dev/Best_Bleu_4': max_accuracy})
 
         log_stats = {**{f'train_{k}': v for k, v in train_stats.items()},
@@ -430,7 +428,7 @@ def train_one_epoch(args, model: torch.nn.Module, criterion: nn.CrossEntropyLoss
 
         total_loss = 0.0
 
-        out_logits, output, frames_feature, stream_loss = model(src_input, tgt_input)
+        out_logits, output, frames_feature = model(src_input, tgt_input)
         label = tgt_input['input_ids'].reshape(-1)
         logits = out_logits.reshape(-1, out_logits.shape[-1])
         tgt_loss = criterion(logits, label.to(device, non_blocking=True))
@@ -446,8 +444,6 @@ def train_one_epoch(args, model: torch.nn.Module, criterion: nn.CrossEntropyLoss
             total_loss += tgt_loss
         else:
             total_loss += tgt_loss + 0.06 * cl_loss * cl_decay
-        # 0.1 固定，不另加命令行参数。只对 npz 里查得到的训练句子有梯度。
-        total_loss = total_loss + 0.1 * stream_loss
         optimizer.zero_grad()
         total_loss.backward()
         # loss.backward()
@@ -455,14 +451,12 @@ def train_one_epoch(args, model: torch.nn.Module, criterion: nn.CrossEntropyLoss
 
         loss_value = tgt_loss.item()
         loss_cl = cl_loss.item()
-        loss_stream = stream_loss.item()
-        if not math.isfinite(loss_value) or not math.isfinite(loss_stream):
-            print("Loss is {}, stream loss is {}, stopping training".format(loss_value, loss_stream))
+        if not math.isfinite(loss_value):
+            print("Loss is {}, stopping training".format(loss_value))
             sys.exit(1)
 
         metric_logger.update(loss=loss_value)
         metric_logger.update(cl_loss=loss_cl)
-        metric_logger.update(stream_loss=loss_stream)
         metric_logger.update(lr=optimizer.param_groups[0]["lr"])
         metric_logger.update(lr_mbart=round(float(optimizer.param_groups[1]["lr"]), 8))
 
@@ -489,7 +483,7 @@ def evaluate(args, dev_dataloader, model, model_without_ddp, tokenizer, criterio
 
         for step, (src_input, tgt_input,_) in enumerate(metric_logger.log_every(dev_dataloader, 10, header)):
 
-            out_logits, output, frames_feature, _ = model(src_input, tgt_input)
+            out_logits, output, frames_feature = model(src_input, tgt_input)
             total_loss = 0.0
             total_cl_loss = 0.0
             label = tgt_input['input_ids'].reshape(-1)
