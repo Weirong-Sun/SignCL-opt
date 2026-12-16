@@ -468,6 +468,83 @@ class gloss_free_model(nn.Module):
             self.sign_emb = nn.Identity()
             self.embed_scale = 1.0
 
+        # 话题和句子损失都用冻结的译文流向量。门控从 0 开始，一开始不改画面。
+        self.use_topic = bool(getattr(args, "stream_topic", False))
+        self.use_sent = bool(getattr(args, "stream_sent", False))
+        self.latest_sent_loss = None
+        if self.use_topic or self.use_sent:
+            from stream_condition import MARGIN, N_NEG, load_stream_bank
+            bank = load_stream_bank()
+            self.register_buffer("stream_vectors", bank["vectors"], persistent=False)
+            self.stream_name_to_row = bank["name_to_row"]
+            self.stream_neighbors = bank["neighbors"]
+            self.stream_train_rows = bank["train_rows"]
+            self.stream_margin = MARGIN
+            self.stream_n_neg = N_NEG
+        if self.use_topic:
+            self.stream_proj = nn.Linear(128, embed_dim)
+            self.stream_gate = nn.Parameter(torch.zeros(1))
+        if self.use_sent:
+            self.sent_proj = nn.Linear(embed_dim, 128)
+
+    def _gather_stream(self, names, like):
+        rows = []
+        for name in names:
+            key = str(name)
+            row = self.stream_name_to_row.get(key)
+            if row is None:
+                row = self.stream_name_to_row.get(key.split("/")[-1])
+            if row is None:
+                raise KeyError(f"没有这条视频的译文流向量: {key}")
+            rows.append(row)
+        index = torch.tensor(rows, device=self.stream_vectors.device, dtype=torch.long)
+        return self.stream_vectors.index_select(0, index).to(dtype=like.dtype)
+
+    def _sentence_loss(self, embeds, mask, names):
+        """把加话题之前的画面序列平均成一个点，靠近译文词槽近邻，远离其他训练句。"""
+        mask_f = mask.to(device=embeds.device, dtype=embeds.dtype)
+        denom = mask_f.sum(dim=1, keepdim=True).clamp(min=1.0)
+        pooled = (embeds * mask_f.unsqueeze(-1)).sum(dim=1) / denom
+        predicted = torch.nn.functional.normalize(self.sent_proj(pooled), dim=-1)
+        pos_rows = []
+        neg_rows = []
+        keep = []
+        train_rows = self.stream_train_rows
+        for position, name in enumerate(names):
+            key = str(name)
+            nbrs = self.stream_neighbors.get(key) or self.stream_neighbors.get(key.split("/")[-1])
+            if not nbrs:
+                continue
+            anchor = self.stream_name_to_row.get(key, self.stream_name_to_row.get(key.split("/")[-1]))
+            positive = nbrs[int(torch.randint(len(nbrs), (1,)).item())]
+            banned = set(nbrs)
+            if anchor is not None:
+                banned.add(anchor)
+            picked = []
+            guard = 0
+            while len(picked) < self.stream_n_neg and guard < 200:
+                guard += 1
+                choice = train_rows[int(torch.randint(len(train_rows), (1,)).item())]
+                if choice in banned or choice in picked:
+                    continue
+                picked.append(choice)
+            if len(picked) < self.stream_n_neg:
+                continue
+            pos_rows.append(positive)
+            neg_rows.append(picked)
+            keep.append(position)
+        if not keep:
+            return predicted.sum() * 0.0
+        chosen = torch.tensor(keep, device=predicted.device, dtype=torch.long)
+        z = predicted.index_select(0, chosen)
+        pos_index = torch.tensor(pos_rows, device=self.stream_vectors.device, dtype=torch.long)
+        neg_index = torch.tensor(neg_rows, device=self.stream_vectors.device, dtype=torch.long)
+        pos = torch.nn.functional.normalize(self.stream_vectors.index_select(0, pos_index), dim=-1)
+        neg = torch.nn.functional.normalize(self.stream_vectors[neg_index], dim=-1)
+        dist_pos = 1.0 - (z * pos).sum(dim=-1)
+        dist_neg = 1.0 - (neg * z.unsqueeze(1)).sum(dim=-1)
+        return torch.nn.functional.relu(dist_pos.unsqueeze(1) - dist_neg + self.stream_margin).mean()
+
     def share_forward(self, src_input):
 
         frames_feature, image_feats = self.backbone(src_input['input_ids'].cuda(), src_input['src_length_batch'])
@@ -475,11 +552,29 @@ class gloss_free_model(nn.Module):
 
         inputs_embeds = self.sign_emb(frames_feature)
         inputs_embeds = self.embed_scale * inputs_embeds
+        # SignCL 仍使用上面的 image_feats，不使用加过话题的序列。
+        if self.use_topic or self.use_sent:
+            names = src_input.get("name_batch")
+            if names is None:
+                raise KeyError("src_input 里没有 name_batch，无法对齐译文流向量")
+            plain_embeds = inputs_embeds
+            plain_mask = attention_mask
+            stream = self._gather_stream(names, inputs_embeds)
+            if self.use_sent and self.training:
+                self.latest_sent_loss = self._sentence_loss(plain_embeds, plain_mask, names)
+            if self.use_topic:
+                topic = self.stream_proj(stream)
+                gated = self.stream_gate * topic
+                inputs_embeds = inputs_embeds + gated.unsqueeze(1)
+                inputs_embeds = torch.cat([inputs_embeds, gated.unsqueeze(1)], dim=1)
+                extra = attention_mask.new_ones(attention_mask.size(0), 1)
+                attention_mask = torch.cat([attention_mask, extra], dim=1)
 
         return inputs_embeds, attention_mask, image_feats
 
     def forward(self, src_input, tgt_input):
 
+        self.latest_sent_loss = None
         inputs_embeds, attention_mask, frames_feature = self.share_forward(src_input)  # inputs_embeds : B, L, C
 
         out = self.mbart(inputs_embeds=inputs_embeds,
@@ -492,14 +587,12 @@ class gloss_free_model(nn.Module):
         output = out['encoder_last_hidden_state'][:, 0, :]
         return out['logits'], output, frames_feature
 
-    def generate(self, src_input, max_new_tokens, num_beams, decoder_start_token_id, logits_processor=None):
+    def generate(self, src_input, max_new_tokens, num_beams, decoder_start_token_id):
         inputs_embeds, attention_mask, frames_feature = self.share_forward(src_input)
 
-        # logits_processor 只在推理的束搜索里给近邻词加分，不改变画面特征。
         out = self.mbart.generate(inputs_embeds=inputs_embeds,
                                   attention_mask=attention_mask.cuda(), max_new_tokens=max_new_tokens,
                                   num_beams=num_beams,
                                   decoder_start_token_id=decoder_start_token_id,
-                                  logits_processor=logits_processor,
                                   )
         return out

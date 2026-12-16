@@ -208,6 +208,7 @@ class S2T_Dataset(Dataset.Dataset):
 
         src_input['src_length_batch'] = src_length_batch
         src_input['new_src_length_batch'] = new_src_lengths
+        src_input['name_batch'] = name_batch
 
         if self.training_refurbish:
             masked_tgt = utils.NoiseInjecting(tgt_batch, self.args.noise_rate, noise_type=self.args.noise_type,
